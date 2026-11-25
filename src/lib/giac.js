@@ -2291,16 +2291,14 @@ function isNegativeInfinityToken(s) {
   return /^-(infinity|inf)$/i.test(s.trim());
 }
 
-// Builds the {text, latex} pair for a normald_cdf(...) result (see parseNormalCdfCall) -
-// `displayValue`/`isExact` come from evaluateNormalCdf below, which decides whether the
-// probability happens to be an exact, terminating value (e.g. 0.5 by symmetry, or 0 for a
-// single point) worth an "=" rather than "≈" (mirrors exactNumberResult's own such-vs-rounded
-// distinction). Relabels the bare number as "P(a <= N(mean,stddev) <= b) ≈ <value>", dropping
-// whichever side is unbounded (see isPositiveInfinityToken/isNegativeInfinityToken) down to
-// "P(N(mean,stddev) <= b)" or "P(N(mean,stddev) >= a)". Returns null (falling back to the
-// plain decimal) when both bounds are unbounded (nothing meaningful left to label) or any
-// argument fails to latex().
-function formatNormalCdfResult(displayValue, isExact, parsed) {
+// Builds the {text, latex} P(...) label for a normald_cdf(...) call (see parseNormalCdfCall) -
+// formatNormalCdfResult/evaluateEmbeddedCdfExpr append its value (see appendProbabilityValue,
+// whose "=" vs "≈" comes from evaluateProbabilityValue below). Labels the call as
+// "P(a <= N(mean,stddev) <= b)", dropping whichever side is unbounded (see
+// isPositiveInfinityToken/isNegativeInfinityToken) down to "P(N(mean,stddev) <= b)" or
+// "P(N(mean,stddev) >= a)". Returns null (falling back to the plain decimal) when both bounds
+// are unbounded (nothing meaningful left to label) or any argument fails to latex().
+function normalCdfLabel(parsed) {
   const { mean, stddev, lower, upper } = parsed;
   const lowerInf = isNegativeInfinityToken(lower);
   const upperInf = isPositiveInfinityToken(upper);
@@ -2331,13 +2329,24 @@ function formatNormalCdfResult(displayValue, isExact, parsed) {
     bodyLatex = `${lowerLatex} \\le ${distLatex} \\le ${upperLatex}`;
     bodyText = `${lower}≤${distText}≤${upper}`;
   }
+  return { text: `P(${bodyText})`, latex: `\\mathrm{P}(${bodyLatex})` };
+}
 
+// Appends the "=<value>"/"≈<value>" tail to an already-built {text, latex} left side (a bare
+// P(...) label, or a whole expression built around one - see evaluateEmbeddedCdfExpr). "=" only
+// when the value is genuinely exact and survives roundForDisplay unrounded.
+function appendProbabilityValue(left, displayValue, isExact) {
   const disp = roundForDisplay(displayValue);
   const exact = isExact && !disp?.rounded;
   return {
-    text: `P(${bodyText})${exact ? '=' : '≈'}${disp ? disp.text : displayValue}`,
-    latex: `\\mathrm{P}(${bodyLatex})${exact ? '=' : '\\approx'}${disp ? disp.latex : displayValue}`,
+    text: `${left.text}${exact ? '=' : '≈'}${disp ? disp.text : displayValue}`,
+    latex: `${left.latex}${exact ? '=' : '\\approx'}${disp ? disp.latex : displayValue}`,
   };
+}
+
+function formatNormalCdfResult(displayValue, isExact, parsed) {
+  const label = normalCdfLabel(parsed);
+  return label ? appendProbabilityValue(label, displayValue, isExact) : null;
 }
 
 // Shared by evaluate() and evaluateApprox(): evaluates a normald_cdf(...) call (see
@@ -2363,12 +2372,16 @@ function normalCdfEvalExpr({ mean, stddev, lower, upper }) {
   return `normald_cdf(${mean},${stddev},${lower},${upper})`;
 }
 
-async function evaluateNormalCdf(normalCdfCall) {
-  if (!normalCdfCall) return null;
-  const giacExpr = normalCdfEvalExpr(normalCdfCall);
+// Evaluates `giacExpr` (a probability built only from bug-free single-bound _cdf calls - see
+// normalCdfEvalExpr/resolveDistributionCdfPlan) as a plain decimal, regardless of the sheet's
+// own exact/approx mode. The exact form is still computed once, quietly, purely to check
+// whether it happens to collapse to a plain rational (0.5 by symmetry, 0 at a single point,
+// ...) worth an "=" instead of "≈" - it's discarded unread whenever it doesn't (e.g. it's
+// erf()-based). Returns {displayValue, isExact}, or {error} (an evaluate()-shaped error result).
+async function evaluateProbabilityValue(giacExpr) {
   const cdfOut = stripTrailingSemicolon(await rawEvalAsync(`evalf(${giacExpr})`));
   if (cdfOut.startsWith('GIAC_ERROR')) {
-    return { raw: cdfOut, isError: true, text: cdfOut.slice(11).trim(), latex: null, isGraphics: false };
+    return { error: { raw: cdfOut, isError: true, text: cdfOut.slice(11).trim(), latex: null, isGraphics: false } };
   }
 
   let displayValue = cdfOut;
@@ -2392,6 +2405,14 @@ async function evaluateNormalCdf(normalCdfCall) {
       }
     }
   }
+  return { displayValue, isExact };
+}
+
+async function evaluateNormalCdf(normalCdfCall) {
+  if (!normalCdfCall) return null;
+  const value = await evaluateProbabilityValue(normalCdfEvalExpr(normalCdfCall));
+  if (value.error) return value.error;
+  const { displayValue, isExact } = value;
 
   const formatted = formatNormalCdfResult(displayValue, isExact, normalCdfCall);
   if (!formatted) return null;
@@ -2400,20 +2421,17 @@ async function evaluateNormalCdf(normalCdfCall) {
   return { raw: displayValue, isError: false, text: formatted.text, latex: formatted.latex, isGraphics: false };
 }
 
-// Builds the {raw, text, latex} result for any *other* distribution's _cdf(...) call -
-// normald_cdf has its own dedicated handling above (evaluateNormalCdf/parseNormalCdfCall),
-// kept separate rather than folded into this so this addition can't destabilize its own
-// already-verified infinity-bound workaround. Mirrors its overall shape - drop a bound that's
-// at the family's own natural support extreme down to a single relation (e.g.
+// Resolves any *other* distribution's parsed _cdf(...) call (see parseDistributionCdfCall)
+// into its P(...) label plus the expression that actually computes it - drop a bound that's at
+// the family's own natural support extreme down to a single relation (e.g.
 // "binomial_cdf(10,0.5,0,6)" -> "P(Bin(10,0.5)<=6)", 0 being Binomial's own natural minimum),
-// mark "=" only when the value is genuinely exact - generalized across every other _cdf family
-// and its own standard notation (see distributionSymbolLatex/distributionSymbolText in
+// in each family's own standard notation (see distributionSymbolLatex/distributionSymbolText in
 // distributionParams.js). The actual "what to compute" decision - carefully avoiding Giac's own
 // two-bound _cdf(...) form, confirmed wrong for several families even with ordinary finite
 // bounds - is shared with the plot panel's own inline probability readout (see
 // resolveDistributionCdfPlan's own comment in distributionParams.js for the full story).
-async function evaluateOtherDistributionCdf(sentExpr) {
-  const parsed = parseDistributionCdfCall(sentExpr);
+// Returns {label: {text, latex}, giacExpr}, or null.
+async function otherDistributionCdfPlan(parsed) {
   if (!parsed || parsed.family === 'normald') return null;
   const { family, params, lower, upper } = parsed;
   const famCfg = DISTRIBUTION_FAMILIES[family];
@@ -2426,29 +2444,6 @@ async function evaluateOtherDistributionCdf(sentExpr) {
   // show at all.
   if (!plan || (plan.lowerDropped && plan.upperDropped)) return null;
   const { giacExpr, lowerDropped, upperDropped } = plan;
-
-  const cdfOut = stripTrailingSemicolon(await rawEvalAsync(`evalf(${giacExpr})`));
-  if (cdfOut.startsWith('GIAC_ERROR')) {
-    return { raw: cdfOut, isError: true, text: cdfOut.slice(11).trim(), latex: null, isGraphics: false };
-  }
-
-  let displayValue = cdfOut;
-  let isExact = false;
-  const exactOut = stripTrailingSemicolon(await rawEvalAsync(`exact(${giacExpr})`));
-  if (!exactOut.startsWith('GIAC_ERROR')) {
-    const exactPart = reinsertableValue(exactOut);
-    const rational = parseExactRational(exactPart);
-    if (rational?.den === 1n) {
-      displayValue = exactPart;
-      isExact = true;
-    } else if (rational) {
-      const exactDecimal = terminatingDecimalString(rational.num, rational.den);
-      if (exactDecimal && sameNumericValue(exactDecimal, cdfOut)) {
-        displayValue = exactDecimal;
-        isExact = true;
-      }
-    }
-  }
 
   const paramLatex = famCfg.params.map((p) => giacToLatex(params[p.key] ?? p.default));
   if (paramLatex.some((l) => l == null)) return null;
@@ -2477,16 +2472,91 @@ async function evaluateOtherDistributionCdf(sentExpr) {
     bodyLatex = `${lowerLatex} \\le ${symbolLatex} \\le ${upperLatex}`;
     bodyText = `${lower}≤${symbolText}≤${upper}`;
   }
+  return { label: { text: `P(${bodyText})`, latex: `\\mathrm{P}(${bodyLatex})` }, giacExpr };
+}
 
-  const disp = roundForDisplay(displayValue);
-  const exact = isExact && !disp?.rounded;
-  return {
-    raw: displayValue,
-    isError: false,
-    text: `P(${bodyText})${exact ? '=' : '≈'}${disp ? disp.text : displayValue}`,
-    latex: `\\mathrm{P}(${bodyLatex})${exact ? '=' : '\\approx'}${disp ? disp.latex : displayValue}`,
-    isGraphics: false,
-  };
+// Builds the {raw, text, latex} result for any *other* distribution's _cdf(...) call -
+// normald_cdf has its own dedicated handling above (evaluateNormalCdf/parseNormalCdfCall),
+// kept separate rather than folded into this so this addition can't destabilize its own
+// already-verified infinity-bound workaround. See otherDistributionCdfPlan.
+async function evaluateOtherDistributionCdf(sentExpr) {
+  const plan = await otherDistributionCdfPlan(parseDistributionCdfCall(sentExpr));
+  if (!plan) return null;
+  const value = await evaluateProbabilityValue(plan.giacExpr);
+  if (value.error) return value.error;
+  const formatted = appendProbabilityValue(plan.label, value.displayValue, value.isExact);
+  return { raw: value.displayValue, isError: false, text: formatted.text, latex: formatted.latex, isGraphics: false };
+}
+
+const CDF_CALL_START_RE = /\b([A-Za-z_][A-Za-z0-9_]*_cdf)\s*\(/gi;
+const CDF_PLACEHOLDER_PREFIX = 'cdfplaceholder';
+
+// A _cdf(...) call used *inside* a larger numeric expression (e.g. "1-normcdf(2027,67,2025)",
+// "binomcdf(10,0.5,3)^2") never reaches evaluateNormalCdf/evaluateOtherDistributionCdf above,
+// which only recognize a whole-input call - so it would otherwise fall through to the generic
+// eval and show normald_cdf's erf()-based exact form. Here each such call is labeled the same
+// P(...) way instead, and the whole expression is shown as e.g. "1-P(N(2027,67)≤2025)≈0.5119":
+// every call is swapped for a placeholder identifier, Giac latex()es that (unevaluated, via
+// fetchLatex's quote()) as the surrounding structure, and each placeholder is then replaced by
+// its own P(...) label. The value itself is computed from the same bug-free single-bound
+// expressions (see normalCdfEvalExpr/otherDistributionCdfPlan) substituted in. Returns null -
+// falling back to the generic path - when there's no such call, any call can't be labeled, or
+// the whole expression doesn't evaluate to a plain real number (e.g. a symbolic bound, or a
+// solve(...) around the call).
+async function evaluateEmbeddedCdfExpr(sentExpr) {
+  const body = stripTrailingSemicolon(sentExpr.trim());
+  if (!/_cdf\s*\(/i.test(body)) return null;
+
+  let skeleton = '';
+  let evalExpr = '';
+  let textOut = '';
+  const labels = [];
+  let pos = 0;
+  CDF_CALL_START_RE.lastIndex = 0;
+  let m;
+  while ((m = CDF_CALL_START_RE.exec(body))) {
+    const openIdx = m.index + m[0].length - 1;
+    const closeIdx = findMatchingParen(body, openIdx);
+    if (closeIdx < 0) return null;
+    const call = body.slice(m.index, closeIdx + 1);
+
+    let plan;
+    const normalCall = parseNormalCdfCall(call);
+    if (normalCall) {
+      const label = normalCdfLabel(normalCall);
+      plan = label && { label, giacExpr: normalCdfEvalExpr(normalCall) };
+    } else {
+      plan = await otherDistributionCdfPlan(parseDistributionCdfCall(call));
+    }
+    if (!plan) return null;
+
+    const before = body.slice(pos, m.index);
+    const placeholder = `${CDF_PLACEHOLDER_PREFIX}${labels.length}`;
+    skeleton += `${before}${placeholder}`;
+    evalExpr += `${before}(${plan.giacExpr})`;
+    textOut += `${before}${plan.label.text}`;
+    labels.push(plan.label);
+    pos = closeIdx + 1;
+    CDF_CALL_START_RE.lastIndex = pos;
+  }
+  if (!labels.length) return null;
+  const rest = body.slice(pos);
+  skeleton += rest;
+  evalExpr += rest;
+  textOut += rest;
+
+  const value = await evaluateProbabilityValue(evalExpr);
+  if (value.error || parseDecimal(value.displayValue) == null) return null;
+
+  const skeletonLatex = await fetchLatex(skeleton);
+  if (skeletonLatex == null) return null;
+  // Giac renders a multi-letter identifier as "\mathrm{cdfplaceholder0}" (bare as a fallback).
+  const latexOut = skeletonLatex.replace(
+    new RegExp(`\\\\mathrm\\{${CDF_PLACEHOLDER_PREFIX}(\\d+)\\}|${CDF_PLACEHOLDER_PREFIX}(\\d+)`, 'g'),
+    (_, i, j) => labels[Number(i ?? j)].latex,
+  );
+  const formatted = appendProbabilityValue({ text: textOut, latex: latexOut }, value.displayValue, value.isExact);
+  return { raw: value.displayValue, isError: false, text: formatted.text, latex: formatted.latex, isGraphics: false };
 }
 
 // Recognizes a top-level domain(expr,var) call and returns its variable name, or null if
@@ -2777,6 +2847,11 @@ export async function evaluate(expr, definitions) {
   // never handled twice.
   const otherCdfResult = await evaluateOtherDistributionCdf(sentExpr);
   if (otherCdfResult) return otherCdfResult;
+
+  // Same P(...) labeling for _cdf calls embedded in a larger expression, e.g.
+  // "1-normcdf(...)" - see evaluateEmbeddedCdfExpr.
+  const embeddedCdfResult = await evaluateEmbeddedCdfExpr(sentExpr);
+  if (embeddedCdfResult) return embeddedCdfResult;
 
   // domain()'s own boolean answer must never reach the generic autosimplify pass below (see
   // evaluateDomain's own comment for why), so it's short-circuited here too.
@@ -3133,6 +3208,10 @@ export async function evaluateApprox(expr, definitions) {
   // Same idea, generalized to every other distribution's _cdf() - see evaluateOtherDistributionCdf.
   const otherCdfResult = await evaluateOtherDistributionCdf(normalized);
   if (otherCdfResult) return otherCdfResult;
+
+  // Same idea for _cdf calls embedded in a larger expression - see evaluateEmbeddedCdfExpr.
+  const embeddedCdfResult = await evaluateEmbeddedCdfExpr(normalized);
+  if (embeddedCdfResult) return embeddedCdfResult;
 
   // Same short-circuit as evaluate() above - domain()'s boolean relation gets corrupted to
   // "true" just as badly by this function's own evalf() step further below (confirmed
