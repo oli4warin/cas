@@ -58,6 +58,11 @@ export function plottableInputForEntry(entry, definitions = new Map()) {
 
   const def = parseDefinition(entry.input);
   if (def && def.kind === 'function' && def.params.length === 1) {
+    // A complex-valued function (e.g. "zr(t):=exp(i*t)") has no real y=f(x) graph - it's
+    // offered as the plot panel's 'complex' row instead, tracing z(t) over the complex plane.
+    if (isComplexValued(def, definitions)) {
+      return { mode: 'complex', patch: { exprZ: `${def.name}(t)` } };
+    }
     return { mode: 'function', patch: { expr: `${def.name}(x)` } };
   }
 
@@ -110,6 +115,24 @@ export function plottableInputForEntry(entry, definitions = new Map()) {
     // Not a system of equations/inequalities in z either - nothing left to offer.
   }
   return null;
+}
+
+// Whether a function definition's body names the imaginary unit "i" - either directly, or
+// through another function this session defined that does (e.g. "g(t):=2*zr(t)"). A purely
+// syntactic check, so something like "f(x):=sqrt(x)" (real for x>=0) still counts as a real
+// function. Doesn't count "i" when it's the function's own parameter or a session variable,
+// since then it isn't the imaginary unit at all. `seen` guards against recursive definitions.
+const IMAGINARY_UNIT_RE = /(?<![A-Za-z0-9_.])i(?![A-Za-z0-9_(])/;
+const CALL_RE = /([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+function isComplexValued(def, definitions, seen = new Set()) {
+  if (seen.has(def.name)) return false;
+  seen.add(def.name);
+  if (!def.params.includes('i') && !definitions.has('i') && IMAGINARY_UNIT_RE.test(def.body)) return true;
+  for (const [, name] of def.body.matchAll(CALL_RE)) {
+    const callee = definitions.get(name);
+    if (callee && callee.kind === 'function' && isComplexValued(callee, definitions, seen)) return true;
+  }
+  return false;
 }
 
 // A plain result that's free in "x" (e.g. expand((x+1)^2) => "x^2+2*x+1", or "a*x+b" - "a"
