@@ -1747,6 +1747,7 @@ export function mountApp(root) {
     scatter: (r) => !r.exprX.trim() && !r.exprY.trim(),
     system: (r) => !r.exprSystem.trim(),
     complexSystem: (r) => !r.exprComplexSystem.trim(),
+    complex: (r) => !r.exprZ.trim(),
   };
   function applyPlotSpec(rows, { mode, patch }) {
     const isBlank = PLOT_SPEC_BLANK[mode];
